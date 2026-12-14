@@ -5,9 +5,9 @@ import logging
 import inspect
 import csv
 from io import StringIO
-from typing import Dict, Type, Tuple, Optional, Protocol, Union
+from typing import Dict, Type, Tuple, Optional, Protocol, Union, Counter as CounterType
 from datetime import timedelta, datetime, time as dt_time
-from collections import Counter
+from collections import Counter, defaultdict
 
 import dateparser
 from scrapy import Spider
@@ -121,6 +121,25 @@ class BaseMonitor(AlertSenderMixin, SpiderStatsAggregatorMixin, BaseScript, Base
     # additional projects in multiproject projects
     additional_projects: Tuple[int, ...] = ()
 
+    # Job outcome check. For every spider and script with finished jobs in the window, the ratio of those jobs whose
+    # close reason is not in normal_close_reasons (e.g. memusage_exceeded, cancelled, failed) is compared against
+    # this maximal threshold, and an alert is emitted if above. The default 0.0 alerts on any abnormal outcome.
+    # Set None to disable the check.
+    max_abnormal_outcome_ratio: Optional[float] = 0.0
+
+    # Per job name overrides of max_abnormal_outcome_ratio: a map from a regex, matched in full against the job name
+    # (spider name, or script name like "py:deliver.py"), to its threshold (None disables the check for it). The first
+    # matching regex wins. Jobs from additional_projects are named "<project id>/<name>".
+    max_abnormal_outcome_ratio_per_job: Dict[str, Optional[float]] = {}
+
+    # Close reasons considered a normal outcome.
+    normal_close_reasons: Tuple[str, ...] = ("finished",)
+
+    def __init__(self):
+        super().__init__()
+        # job name -> close reason -> number of jobs, counted by check_spiders()
+        self._job_outcomes: Dict[str, CounterType[str]] = defaultdict(Counter)
+
     def add_argparser_options(self):
         super().add_argparser_options()
         self.argparser.add_argument(
@@ -229,6 +248,7 @@ that can be recognized by dateparser.""",
                     LOG.info(f"Checking {check_name}...")
                     method(start_limit, end_limit)
 
+        self.run_job_outcomes_check(start_limit, end_limit)
         self.stats_postprocessing(start_limit, end_limit)
         self.run_stats_ratios()
         if self.args.generate_report:
@@ -238,6 +258,54 @@ that can be recognized by dateparser.""",
         self.upload_stats()
         self.print_stats()
         self.close()
+
+    def _count_job_outcome(self, jobdict: JobDict):
+        name: str = jobdict["spider"]
+        project_id = jobdict["key"].split("/")[0]
+        if project_id != str(self.project_id):
+            name = f"{project_id}/{name}"
+        self._job_outcomes[name][jobdict.get("close_reason") or "no close reason"] += 1
+
+    def get_max_abnormal_outcome_ratio(self, name: str) -> Optional[float]:
+        for regex, threshold in self.max_abnormal_outcome_ratio_per_job.items():
+            if re.fullmatch(regex, name):
+                return threshold
+        return self.max_abnormal_outcome_ratio
+
+    def run_job_outcomes_check(self, start_limit, end_limit):
+        """
+        Generates the job_outcomes/ stats of every spider and script with abnormally finished jobs in the window,
+        and calls abnormal_outcome_hook() for the ones above their maximal abnormal outcome ratio.
+        """
+        for name, outcomes in sorted(self._job_outcomes.items()):
+            total = sum(outcomes.values())
+            abnormal = {
+                reason: count for reason, count in outcomes.items() if reason not in self.normal_close_reasons
+            }
+            if not abnormal:
+                continue
+            ratio = sum(abnormal.values()) / total
+            self.stats.set_value(f"job_outcomes/{name}/total", total)
+            for reason, count in abnormal.items():
+                self.stats.set_value(f"job_outcomes/{name}/abnormal/{reason}", count)
+            self.stats.set_value(f"job_outcomes/{name}/abnormal_ratio", round(ratio, 4))
+            threshold = self.get_max_abnormal_outcome_ratio(name)
+            if threshold is not None and ratio > threshold:
+                self.abnormal_outcome_hook(start_limit, end_limit, name, total, abnormal, threshold)
+
+    def abnormal_outcome_hook(
+        self, start_limit, end_limit, name: str, total: int, abnormal: Dict[str, int], threshold: float
+    ):
+        """
+        Called for every spider/script whose ratio of abnormally finished jobs is above its threshold.
+        abnormal is a map from close reason to job count. Override for a custom reaction.
+        """
+        count = sum(abnormal.values())
+        reasons = ", ".join(f"{reason}: {num}" for reason, num in sorted(abnormal.items(), key=lambda x: -x[1]))
+        self.append_message(
+            f"{name}: {count} of {total} finished jobs ({count / total:.1%}) ended abnormally ({reasons}). "
+            f"Max allowed: {threshold:.1%}."
+        )
 
     def run_stats_ratios(self):
         """
@@ -345,6 +413,7 @@ that can be recognized by dateparser.""",
             ),
             start=1,
         ):
+            self._count_job_outcome(jobdict)
             if jobdict["spider"] in spiders:
                 self.spider_job_hook(jobdict)
                 stats_added_prefix = self._get_stats_prefix_from_spider_class(spiders[jobdict["spider"]])

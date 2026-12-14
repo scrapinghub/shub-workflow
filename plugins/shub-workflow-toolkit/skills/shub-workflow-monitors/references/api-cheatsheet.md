@@ -11,7 +11,7 @@ Source:
 ## What it is
 
 `BaseMonitor` is a **`BaseScript`** (not a loop manager). `run()` computes a time window, runs every
-`check_*` method, then `stats_postprocessing` → ratios → optional report → stat hooks → save-to-
+`check_*` method, then the job outcome check → `stats_postprocessing` → ratios → optional report → stat hooks → save-to-
 collection (if `--collection-name`) → upload/print stats → `close()` (sends queued alerts). It runs
 **once** and exits — schedule it periodically.
 
@@ -28,11 +28,19 @@ collection (if `--collection-name`) → upload/print stats → `close()` (sends 
 | `stats_hooks` | `((stat_regex, method_name), …)` — call a method per matching stat. |
 | `report_table` | header row + data rows for `generate_report()`. |
 | `additional_projects` | extra project ids to scan. Applies to **both** the spider scan and the script-stats/script-logs scans (everything goes through `get_jobs_in_window`, which loops `(self.project_id,) + self.additional_projects`). A `target_script_stats` regex set therefore runs against that script's jobs in every scanned project; entries simply don't match where a stat is absent, so you can rename per-project stat variants to a common name. |
+| `max_abnormal_outcome_ratio` | job outcome check: max ratio of a spider's/script's finished jobs in the window whose close reason is not in `normal_close_reasons`; above it → alert. Default `0.0` (any abnormal job alerts); `None` disables. |
+| `max_abnormal_outcome_ratio_per_job` | `{name_regex: threshold_or_None}` — per job overrides, regex **full-matched** against the spider name or `py:script.py`; first match wins. Jobs from `additional_projects` are named `<project_id>/<name>`. |
+| `normal_close_reasons` | close reasons counted as normal. Default `("finished",)`. |
 | `default_subject` | default alert subject (`--subject` overrides). |
 
 Always-on defaults (`BASE_TARGET_SPIDER_STATS`): `downloader/response_status_count/`,
 `downloader/response_count`, `item_scraped_count`, `spider_exceptions/`, `scrapy-zyte-api/429`,
 `zyte_api_proxy/response/status/429` — emitted as `<prefix>/<statkey>/<spider>` and `/total`.
+
+Job outcome stats (only for names with abnormal jobs): `job_outcomes/<name>/total`,
+`job_outcomes/<name>/abnormal/<close_reason>`, `job_outcomes/<name>/abnormal_ratio`. The outcomes are
+counted in `check_spiders`' scan, which lists **every** finished job of the window (spiders of any class
+and scripts), so a subclass overriding `check_spiders` without calling `super()` disables the check.
 
 ## Methods you override
 
@@ -43,6 +51,7 @@ Always-on defaults (`BASE_TARGET_SPIDER_STATS`): `downloader/response_status_cou
 | `stats_postprocessing(self, start_limit, end_limit)` | derive stats / build `report_table` after checks. |
 | a `stats_hooks` method `(self, start_limit, end_limit, value, *regex_groups)` | react to a stat (e.g. threshold → `append_message`). |
 | `aggregate_spider_stats(jobdict, prefix="")` / `generate_report()` | override to customize aggregation / report. |
+| `abnormal_outcome_hook(start, end, name, total, abnormal, threshold)` | called per job name above its abnormal outcome threshold (`abnormal` = `{close_reason: count}`); default appends an alert message. |
 
 ## Alerts
 

@@ -76,6 +76,11 @@ API tables: [references/api-cheatsheet.md](references/api-cheatsheet.md).
   monitor's own jobs with the **scanjobs** tool (filter by its run tag, `-s` the stat, `--plot`) —
   see the `scanjobs-programs` skill. A lightweight complement to `--collection-name`, often
   predefined as scanjobs `programs`.
+- **The job outcome check is on by default.** With `max_abnormal_outcome_ratio = 0.0`, every spider
+  or script with a finished job whose close reason isn't `"finished"` (`memusage_exceeded`, `cancelled`,
+  `failed`, …) raises an alert. Jobs cancelled on purpose (managers stopped/restarted by design, a job
+  another script stops to flush it) need a `max_abnormal_outcome_ratio_per_job` entry (`None` = off),
+  or extra `normal_close_reasons`.
 - **Always `super().add_argparser_options()`** before adding CLI args.
 
 ## Entry point boilerplate
