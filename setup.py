@@ -19,6 +19,7 @@ setup(
         "sqlitedict==2.1.0",
         "boto3>=1.9.92",
         "bloom-filter2==2.0.0",
+        "dateparser",
         "tenacity",
         "typing-extensions",
         "scrapy",
