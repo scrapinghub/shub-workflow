@@ -184,3 +184,5 @@ Minor version changes:
 - 1.14.49: google credentials handling improvements
 - 1.14.50: added helper method for detecting/alerting near expiration date of google application credential
 - 1.14.51: loop scripts: add a default of 5% jitter to max running time.
+- 1.14.52: monitor: allow to send alerts on bad job outcome threshold
+- 1.14.53: issuers: print a periodic report of read vs wrote per source
