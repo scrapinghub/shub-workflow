@@ -998,3 +998,61 @@ class StoppedSpiderFlushTest(IssuerTestBase):
         # the stopped sources were flushed, the running one is still pending
         self.assertEqual(sorted(items[0]["url"] for _dest, items in issuer.written), ["u-s1", "u-s3"])
         self.assertEqual([i["url"] for i in issued_items(issuer)], ["u-s2"])
+
+
+class DupesReportTest(IssuerTestBase):
+    def feed(self, issuer, urls_by_source):
+        for source, urls in urls_by_source.items():
+            for url in urls:
+                issuer.process_item(cast(MyItem, {"url": url, "source": source}), InputSource("in/0_x.jl.gz"))
+
+    def report_lines(self, logs):
+        return [line.split("UTC, ", 1)[1] for line in logs.output if "Dupes report" in line]
+
+    def test_report_per_source_and_total_then_reset(self):
+        issuer = self.make(RecordingFSIssuer, [])
+        self.feed(issuer, {"s2": ["a", "b", "a", "a"], "s1": ["c"]})
+        with self.assertLogs("shub_workflow.issuer", "INFO") as logs:
+            issuer.log_dupes_report()
+        self.assertEqual(
+            self.report_lines(logs),
+            [
+                "source 's1': read 1, dupes 0 (0.00%), issued 1",
+                "source 's2': read 4, dupes 2 (50.00%), issued 2",
+                "source 'TOTAL': read 5, dupes 2 (40.00%), issued 3",
+            ],
+        )
+        # the next report covers only what was read since: "a" is still a dupe, the cumulative stat is untouched
+        self.feed(issuer, {"s2": ["a"]})
+        with self.assertLogs("shub_workflow.issuer", "INFO") as logs:
+            issuer.log_dupes_report()
+        self.assertEqual(
+            self.report_lines(logs),
+            [
+                "source 's2': read 1, dupes 1 (100.00%), issued 0",
+                "source 'TOTAL': read 1, dupes 1 (100.00%), issued 0",
+            ],
+        )
+        self.assertEqual(issuer.stats.get_value("urls/dupes"), 3)
+
+    def test_loop_reports_only_once_the_period_boundary_is_passed(self):
+        issuer = self.make(RecordingFSIssuer, [])
+        # periods are aligned to multiples of the period since the epoch: with 1 day, the next UTC midnight
+        self.assertEqual(issuer.next_dupes_report % 86400, 0)
+        self.assertTrue(0 < issuer.next_dupes_report - issuer.period_start <= 86400)
+        self.feed(issuer, {"s1": ["a"]})
+        with patch("shub_workflow.script.BaseScript.get_project_running_spiders", return_value={SpiderName("s1")}), \
+                patch.object(issuer, "get_new_inputs", return_value=[]), \
+                patch.object(issuer, "log_dupes_report") as mocked_report:
+            issuer.workflow_loop()
+            mocked_report.assert_not_called()
+            issuer.next_dupes_report = 0
+            issuer.workflow_loop()
+            mocked_report.assert_called_once()
+
+    def test_disabled(self):
+        class NoReportIssuer(RecordingFSIssuer):
+            dupes_report_period_secs = 0
+
+        issuer = self.make(NoReportIssuer, [])
+        self.assertEqual(issuer.next_dupes_report, float("inf"))

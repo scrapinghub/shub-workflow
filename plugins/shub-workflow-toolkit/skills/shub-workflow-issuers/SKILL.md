@@ -131,9 +131,10 @@ also counts every reloaded delivered id. Neither counts the items *read*. And `u
 is a **ratio** (`set`, not incremented), so it must never be summed across jobs — to aggregate several
 jobs of one source, sum `urls/issued/<source>` and derive the rate from the sums. And since **every
 stat is cumulative over the job's whole life**, a long-running issuer cannot tell you *when* it did
-something: for that, filter its timestamped `Read <n> records from …` / `Wrote <n> records to …` log
-lines server-side — an input read with nothing written is 100% dupes, which no stat can distinguish
-from "not reached yet". Full stat table and log-line cycle:
+something: for that, read its periodic `Dupes report …` log lines (read/dupes/issued per source for
+each `dupes_report_period_secs` window, default one UTC day), or filter its timestamped
+`Read <n> records from …` / `Wrote <n> records to …` log lines server-side — an input read with
+nothing written is 100% dupes, which no stat can distinguish from "not reached yet". Full stat table and log-line cycle:
 [references/api-cheatsheet.md](references/api-cheatsheet.md#stats-reported-what-to-read-from-outside).
 
 ## Core procedure

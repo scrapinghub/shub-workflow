@@ -65,6 +65,7 @@ target matches many spiders a big-backlog source can't starve the others. No-op 
 | `persist_items_queue_on_disk` | `False` | back each output-queue bucket with an on-disk `SqliteDict` instead of an in-memory dict — low memory (items read from disk in chunks and streamed to the output file), slower. Use for large items whose batch won't fit in RAM (e.g. metadata-heavy deliveries). |
 | `persist_items_queue_dir` | `None` (cwd) | directory for the `persist_items_queue_on_disk` sqlite files. Defaults to cwd (rather than `tempfile`'s default `/tmp`), so a big batch doesn't depend on how much room `/tmp` has. |
 | `items_queue_read_chunk_size` | `100` | items read at a time from an on-disk bucket when writing the output file; peak flush memory ≈ this × item size. Lower it for very big items. No effect without `persist_items_queue_on_disk`. |
+| `dupes_report_period_secs` | `86400` | every this many seconds, log per source and in total the items read, dupes and issued **during that period** (`Dupes report …` lines, see below). Periods aligned to the epoch (1 day ⇒ UTC days); `0` disables. |
 | `explode_input_items` | `None` | jmespath to a list **inside** each raw record; when set, `process_item()` runs once per selected object (one record → many items) instead of once per record. Avoids overriding `process_input` just to explode. |
 | `input_slot` / `output_slot` | `None` | pin this instance to one input / output slot. |
 | `dedupe` | `True` | bloom-filter de-duplication (set `False` for delivery). |
@@ -130,6 +131,19 @@ logfilter = json.dumps(["message", "matches", [f"Read [0-9]+ records from .*/{so
 for logline in script.get_job(jobkey).logs.iter(filter=logfilter, startts=since_epoch_ms, count=1):
     ...
 ```
+
+For the dedup rate over time there is a ready-made line: every `dupes_report_period_secs` (default one
+day, aligned to UTC days), and once more on close for the partial last period, the issuer logs the
+counts of that period only, one line per source plus a `TOTAL` line:
+
+```
+Dupes report 2026-12-18 00:00:41 - 2026-12-19 00:02:13 UTC, source 'mysource': read 1234567, dupes 1170000 (94.77%), issued 64567
+```
+
+Unlike `urls/dupesrate/<source>`, these counts are additive across jobs, so the reports of several
+issuers (e.g. one deduplicator per slot) can be summed per window. A monitor collects them with
+`target_script_logs`; scanjobs with `-l`. The check runs once per loop, so a window closes up to one loop
+after the boundary, and its exact start and end are in the line.
 
 The per-input cycle, in order (`<source>` appears in the batch file names):
 

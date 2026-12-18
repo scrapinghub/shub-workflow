@@ -266,6 +266,13 @@ class IssuerScript(BaseLoopScript, Generic[ITEMTYPE, PROCESS_INPUT_ARGS_TYPE]):
     # flush time is roughly this many items, so keep it small when items are big: 100 items of 100 KB ~ 10 MB.
     # Only relevant with persist_items_queue_on_disk.
     items_queue_read_chunk_size: int = 100
+    # Every this many seconds (default: 1 day), log a report of the items read, the duplicates found and the items
+    # issued during that period, per source and in total (see log_dupes_report()). The urls/dupesrate stats are
+    # cumulative over the whole job, so in an issuer that runs for days they hide a recent change. The reports are
+    # aligned to multiples of the period since the epoch (with the default, UTC days), so the reports of several
+    # issuer jobs cover the same windows. The check runs once per loop, so a report closes up to one loop after the
+    # boundary. The last report, on close, covers a partial period. 0 disables the reports.
+    dupes_report_period_secs: int = 86400
 
     def __init__(self):
         super().__init__()
@@ -285,6 +292,11 @@ class IssuerScript(BaseLoopScript, Generic[ITEMTYPE, PROCESS_INPUT_ARGS_TYPE]):
         self.totalcounters: Dict[str, int] = Counter()
         self.running_spiders_check_time: Dict[Source, int] = {}
         self.__loaded_delivered: bool = False
+        self.period_read: Dict[str, int] = Counter()
+        self.period_dupes: Dict[str, int] = Counter()
+        self.period_issued: Dict[str, int] = Counter()
+        self.period_start: float = time.time()
+        self.next_dupes_report: float = self._next_report_boundary(self.period_start)
 
     @abc.abstractmethod
     def build_item_id(self, item: ITEMTYPE) -> ItemId:
@@ -320,14 +332,17 @@ class IssuerScript(BaseLoopScript, Generic[ITEMTYPE, PROCESS_INPUT_ARGS_TYPE]):
         canonical_name = item["source"]
 
         self.totalcounters[canonical_name] += 1
+        self.period_read[canonical_name] += 1
         item["id"] = self.build_item_id(item)
 
         if item["id"] in self.seen:
             self.stats.inc_value("urls/dupes")
             self.dupescounters[canonical_name] += 1
+            self.period_dupes[canonical_name] += 1
 
         if not self.dedupe or item["id"] not in self.seen:
             self.issue_item(item)
+            self.period_issued[canonical_name] += 1
             self.seen.add(item["id"])
             self.stats.inc_value("urls/issued")
             self.stats.inc_value("urls/seen")
@@ -461,7 +476,43 @@ class IssuerScript(BaseLoopScript, Generic[ITEMTYPE, PROCESS_INPUT_ARGS_TYPE]):
         for slots_sources in self.pending_inputs_to_remove.values():
             slots_sources.discard((output_slot, source))
 
+    def _next_report_boundary(self, after: float) -> float:
+        period = self.dupes_report_period_secs
+        return (after // period + 1) * period if period > 0 else float("inf")
+
+    def log_dupes_report(self):
+        """
+        Log, per source and in total, the items read, the duplicates found and the items issued since the last
+        report, and reset the counters. Each line has the form:
+
+            Dupes report <start> - <end> UTC, source '<source>': read <n>, dupes <n> (<rate>%), issued <n>
+
+        with source 'TOTAL' for the totals line.
+        """
+        end = time.time()
+        fmt = "%Y-%m-%d %H:%M:%S"
+        window = f"{time.strftime(fmt, time.gmtime(self.period_start))} - {time.strftime(fmt, time.gmtime(end))} UTC"
+        lines = [
+            (source, self.period_read[source], self.period_dupes[source], self.period_issued[source])
+            for source in sorted(self.period_read)
+        ]
+        lines.append(
+            ("TOTAL", sum(self.period_read.values()), sum(self.period_dupes.values()), sum(self.period_issued.values()))
+        )
+        for source, read, dupes, issued in lines:
+            rate = f"{100 * dupes / read:.2f}" if read else "0.00"
+            LOGGER.info(
+                f"Dupes report {window}, source '{source}': read {read}, dupes {dupes} ({rate}%), issued {issued}"
+            )
+        self.period_read.clear()
+        self.period_dupes.clear()
+        self.period_issued.clear()
+        self.period_start = end
+        self.next_dupes_report = self._next_report_boundary(end)
+
     def on_close(self):
+        if self.dupes_report_period_secs > 0:
+            self.log_dupes_report()
         super().on_close()
         self.seen.close()
         self.flush_files()
@@ -794,6 +845,9 @@ class IssuerScript(BaseLoopScript, Generic[ITEMTYPE, PROCESS_INPUT_ARGS_TYPE]):
                             self.send_file(slot, source)
                     else:
                         self.running_spiders_check_time.pop(source, None)
+
+        if time.time() >= self.next_dupes_report:
+            self.log_dupes_report()
 
         if not new_inputs and self.close_on_no_inputs:
             return False
